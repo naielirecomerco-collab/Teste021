@@ -102,6 +102,22 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
           $bytes = [Convert]::FromBase64String($env:TS_STATE_B64)
           [System.IO.File]::WriteAllBytes($stateFile, $bytes)
+
+          try {
+              $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+              $json = Get-Content $stateFile -Raw | ConvertFrom-Json
+              $cur = $json.PSObject.Properties | Where-Object { $_.Name -like '_current/*' } | Select-Object -First 1
+              if ($cur) {
+                  $newKey = "_current/$sid"
+                  if (-not ($json.PSObject.Properties.Name -contains $newKey)) {
+                      $json | Add-Member -NotePropertyName $newKey -NotePropertyValue $cur.Value
+                  }
+                  $json | ConvertTo-Json -Depth 10 -Compress | Set-Content -Path $stateFile -Encoding ascii
+              }
+          } catch {
+              Write-Host "Aviso ao ajustar SID: $($_.Exception.Message)"
+          }
+
           "TS_RESTORED=1" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           Start-Service -Name Tailscale -ErrorAction SilentlyContinue
           Start-Sleep -Seconds 3
