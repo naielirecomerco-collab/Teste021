@@ -36,14 +36,6 @@ jobs:
               Restart-Service -Name TermService -Force
           }
 
-      - name: Restore Tailscale state
-        uses: actions/cache@v4
-        with:
-          path: C:\ProgramData\Tailscale
-          key: tailscale-state-${{ github.repository }}-v1
-          restore-keys: |
-            tailscale-state-${{ github.repository }}-
-
       - name: Create RDP User
         shell: powershell
         env:
@@ -92,18 +84,44 @@ jobs:
 
           Remove-Item $installerPath -Force
 
+      - name: Restore Tailscale Identity
+        shell: powershell
+        env:
+          TS_STATE_B64: ${{ secrets.TS_STATE_B64 }}
+        run: |
+          $stateDir = 'C:\ProgramData\Tailscale'
+          $stateFile = Join-Path $stateDir 'server-state.conf'
+
+          if ([string]::IsNullOrWhiteSpace($env:TS_STATE_B64)) {
+              Write-Host "Sem TS_STATE_B64, seguindo com authkey."
+              exit 0
+          }
+
+          Stop-Service -Name Tailscale -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 2
+          New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
+          $bytes = [Convert]::FromBase64String($env:TS_STATE_B64)
+          [System.IO.File]::WriteAllBytes($stateFile, $bytes)
+          "TS_RESTORED=1" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          Start-Service -Name Tailscale -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 3
+
       - name: Establish Tailscale Connection
         shell: powershell
         env:
           TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
         run: |
           $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          $stateFile = 'C:\ProgramData\Tailscale\server-state.conf'
 
-          if ([string]::IsNullOrWhiteSpace($env:TS_AUTHKEY)) {
-              throw "Secret TAILSCALE_AUTH_KEY nao configurado."
+          if ($env:TS_RESTORED -eq '1' -and (Test-Path $stateFile)) {
+              & $ts up --hostname="rdp-permanente" --accept-routes
+          } else {
+              if ([string]::IsNullOrWhiteSpace($env:TS_AUTHKEY)) {
+                  throw "Sem estado Tailscale e sem TAILSCALE_AUTH_KEY."
+              }
+              & $ts up --authkey="$env:TS_AUTHKEY" --hostname="rdp-permanente" --accept-routes
           }
-
-          & $ts up --authkey="$env:TS_AUTHKEY" --hostname="rdp-permanente" --accept-routes
 
           $tsIP = $null
           $retries = 0
@@ -149,14 +167,6 @@ jobs:
           if (-not $connected) {
               throw "RDP port 3389 is not reachable on $env:TAILSCALE_IP."
           }
-
-      - name: Save Tailscale state
-        if: always()
-        continue-on-error: true
-        uses: actions/cache/save@v4
-        with:
-          path: C:\ProgramData\Tailscale
-          key: tailscale-state-${{ github.repository }}-v1
 
       - name: Publish Access
         shell: powershell
