@@ -2,11 +2,21 @@ name: RDP
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '0 */4 * * *'
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: rdp-permanente
+  cancel-in-progress: false
 
 jobs:
   secure-rdp:
     runs-on: windows-latest
-    timeout-minutes: 3600
+    timeout-minutes: 350
 
     steps:
       - name: Configure RDP
@@ -20,29 +30,31 @@ jobs:
           Set-ItemProperty -Path $tcpPath -Name 'SecurityLayer' -Value 0 -Force
 
           netsh advfirewall firewall delete rule name="RDP-Tailscale" 2>$null
-          netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389
+          netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389 | Out-Null
 
           if (Get-Service -Name TermService -ErrorAction SilentlyContinue) {
               Restart-Service -Name TermService -Force
           }
 
+      - name: Restore Tailscale state
+        uses: actions/cache@v4
+        with:
+          path: C:\ProgramData\Tailscale
+          key: tailscale-state-${{ github.repository }}-v1
+          restore-keys: |
+            tailscale-state-${{ github.repository }}-
+
       - name: Create RDP User
         shell: powershell
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
         run: |
           $username = "Skyro"
+          $password = $env:RDP_PASSWORD
+          if ([string]::IsNullOrWhiteSpace($password)) {
+              $password = "Skyro@Permanente#2027"
+          }
 
-          $upper = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.ToCharArray()
-          $lower = 'abcdefghijklmnopqrstuvwxyz'.ToCharArray()
-          $numbers = '0123456789'.ToCharArray()
-          $special = '!@#$%^&*()-_=+[]{}:,.?'.ToCharArray()
-
-          $passwordChars = @()
-          $passwordChars += $upper | Get-Random -Count 4
-          $passwordChars += $lower | Get-Random -Count 4
-          $passwordChars += $numbers | Get-Random -Count 4
-          $passwordChars += $special | Get-Random -Count 4
-
-          $password = -join ($passwordChars | Sort-Object { Get-Random })
           $securePassword = ConvertTo-SecureString $password -AsPlainText -Force
 
           if (Get-LocalUser -Name $username -ErrorAction SilentlyContinue) {
@@ -63,13 +75,12 @@ jobs:
               throw "Failed to create RDP user."
           }
 
-          "RDP_CREDS=User: $username | Password: $password" |
-            Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "RDP_USER=$username" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Install Tailscale
         shell: powershell
         run: |
-          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"
           $installerPath = "$env:TEMP\tailscale.msi"
 
           Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
@@ -82,68 +93,104 @@ jobs:
 
       - name: Establish Tailscale Connection
         shell: powershell
+        env:
+          TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
         run: |
-          & "$env:ProgramFiles\Tailscale\tailscale.exe" up `
-            --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} `
-            --hostname=gh-runner-$env:GITHUB_RUN_ID
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          if ([string]::IsNullOrWhiteSpace($env:TS_AUTHKEY)) {
+              throw "Secret TAILSCALE_AUTH_KEY nao configurado."
+          }
+
+          & $ts up --authkey="$env:TS_AUTHKEY" --hostname="rdp-permanente" --accept-routes
 
           $tsIP = $null
           $retries = 0
-
-          while (-not $tsIP -and $retries -lt 10) {
-              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
-
-              if (-not $tsIP) {
-                  Start-Sleep -Seconds 5
-              }
-
+          while (-not $tsIP -and $retries -lt 20) {
+              $tsIP = (& $ts ip -4 2>$null | Select-Object -First 1)
+              if ($tsIP) { $tsIP = $tsIP.Trim() }
+              if (-not $tsIP) { Start-Sleep -Seconds 5 }
               $retries++
           }
 
           if (-not $tsIP) {
-              Write-Error "Tailscale IP not assigned. Exiting."
-              exit 1
+              throw "Tailscale IP not assigned."
           }
 
+          $dnsName = ""
+          try {
+              $status = & $ts status --json | ConvertFrom-Json
+              if ($status.Self.DNSName) { $dnsName = $status.Self.DNSName.TrimEnd('.') }
+          } catch { }
+
           "TAILSCALE_IP=$tsIP" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "TAILSCALE_DNS=$dnsName" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Verify RDP Accessibility
         shell: powershell
         run: |
           $connected = $false
+          for ($i = 1; $i -le 10; $i++) {
+              $client = New-Object System.Net.Sockets.TcpClient
+              try {
+                  $iar = $client.BeginConnect($env:TAILSCALE_IP, 3389, $null, $null)
+                  if ($iar.AsyncWaitHandle.WaitOne(3000, $false) -and $client.Connected) {
+                      $connected = $true
+                      $client.EndConnect($iar)
+                  }
+              } catch { }
+              finally { $client.Close() }
 
-          for ($i = 1; $i -le 6; $i++) {
-              $result = Test-NetConnection `
-                -ComputerName $env:TAILSCALE_IP `
-                -Port 3389 `
-                -WarningAction SilentlyContinue
-
-              if ($result.TcpTestSucceeded) {
-                  $connected = $true
-                  break
-              }
-
-              Start-Sleep -Seconds 5
+              if ($connected) { break }
+              Start-Sleep -Seconds 3
           }
 
           if (-not $connected) {
-              throw "RDP port 3389 is not reachable."
+              throw "RDP port 3389 is not reachable on $env:TAILSCALE_IP."
           }
+
+      - name: Publish Access
+        shell: powershell
+        run: |
+          $addr = if ($env:TAILSCALE_DNS) { $env:TAILSCALE_DNS } else { $env:TAILSCALE_IP }
+
+          $screen = @"
+          ======================================
+          RDP PERMANENTE
+          ======================================
+          Endereco : $addr
+          IP       : $env:TAILSCALE_IP
+          Usuario  : $env:RDP_USER
+          Senha    : (definida no secret RDP_PASSWORD)
+          ======================================
+          "@
+
+          Write-Host $screen
+          $screen | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: Maintain Connection
         shell: powershell
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          Write-Host ""
-          Write-Host "======================================"
-          Write-Host "RDP ACCESS"
-          Write-Host "======================================"
-          Write-Host "Address : $env:TAILSCALE_IP"
-          Write-Host "Username: Skyro"
-          Write-Host "Credentials: $env:RDP_CREDS"
-          Write-Host "======================================"
-          Write-Host ""
+          $deadline = (Get-Date).AddMinutes(330)
 
-          while ($true) {
-              Write-Host "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] RDP Active"
+          while ((Get-Date) -lt $deadline) {
+              Write-Host "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] RDP ativo em $env:TAILSCALE_DNS ($env:TAILSCALE_IP)"
               Start-Sleep -Seconds 300
+          }
+
+          $headers = @{
+              Authorization          = "Bearer $env:GITHUB_TOKEN"
+              Accept                 = "application/vnd.github+json"
+              'X-GitHub-Api-Version' = "2022-11-28"
+          }
+          $body = '{"ref":"main"}'
+          $uri = "https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions/workflows/main.yml/dispatches"
+
+          try {
+              Invoke-RestMethod -Method Post -Uri $uri -Headers $headers -Body $body -ContentType 'application/json'
+              Write-Host "Proxima execucao disparada."
+          } catch {
+              Write-Warning "Falha ao disparar proxima execucao: $($_.Exception.Message)"
           }
