@@ -150,6 +150,14 @@ jobs:
               throw "RDP port 3389 is not reachable on $env:TAILSCALE_IP."
           }
 
+      - name: Save Tailscale state
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: C:\ProgramData\Tailscale
+          key: tailscale-state-${{ github.repository }}-v1
+
       - name: Publish Access
         shell: powershell
         run: |
